@@ -57,6 +57,19 @@ jobs:
           if (Test-Path third_party_local) { throw 'third_party_local must not be tracked in Git' }
           scripts/ci/fetch-sdks.ps1 -VeyraRoot . -WorkRoot C:\sdk-src -ManifestOut C:\sdk-manifest.json
 
+      - name: Stage CUDA driver headers for VFG & RTX Video SR
+        run: |
+          $url = 'https://developer.download.nvidia.com/compute/cuda/redist/cuda_cudart/windows-x86_64/cuda_cudart-windows-x86_64-12.6.37-archive.zip'
+          $expected = 'c66badb16921c4acb7abc38f211d530c2f290bd52c2cbdb5fb12095dc6eab0a9'
+          $zip = 'C:\cuda_cudart.zip'
+          Invoke-WebRequest -Uri $url -OutFile $zip
+          $actual = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $expected) { throw "cuda_cudart SHA256 mismatch: $actual != $expected" }
+          Expand-Archive -Path $zip -DestinationPath C:\cuda-cudart -Force
+          if (-not (Test-Path 'C:\cuda-cudart\cuda_cudart-windows-x86_64-12.6.37-archive\include\cuda.h')) {
+            throw 'cuda.h missing after extracting cuda_cudart'
+          }
+
       - name: Install Qt ${{ env.QT_VERSION }}
         uses: jurplel/install-qt-action@d325aaf2a8baeeda41ad0b5d39f84a6af9bcf005 # v4.3.0
         with:
@@ -143,10 +156,14 @@ jobs:
             -DVEYRA_BUILD_QML_UI=ON `
             -DVEYRA_ENABLE_EXPERIMENTAL_DLSSNR=ON `
             "-DVEYRA_DLSS_SDK_ROOT=$((Resolve-Path third_party_local/nvidia/DLSS_SDK_310.9.16).Path)" `
+            "-DVEYRA_CUDA_DRIVER_INCLUDE_DIR=C:/cuda-cudart/cuda_cudart-windows-x86_64-12.6.37-archive/include" `
             -DVEYRA_FFMPEG_ROOT=C:/v/installed/x64-windows `
             -DVEYRA_LIBASS_ROOT=C:/v/installed/x64-windows-static `
             -DVEYRA_LIBDOVI_ROOT=C:/dovi `
             "-DCMAKE_PREFIX_PATH=$env:QT_ROOT_DIR"
+          if (-not (Select-String -Path C:\b\build.ninja -Pattern 'VEYRA_HAVE_CUDA_DRIVER_HEADERS=1' -Quiet)) {
+            throw 'VEYRA_HAVE_CUDA_DRIVER_HEADERS=1 was not enabled in CMake build'
+          }
 
       - name: Build veyra_qml_ui, virtual camera and shaders
         run: |
