@@ -64,7 +64,7 @@ NvencLiveEncoder::~NvencLiveEncoder(){close();}
 std::vector<uint8_t> NvencLiveEncoder::headers() const{return p_->sequence;}
 std::wstring NvencLiveEncoder::lastError() const{return p_->error;}
 std::wstring NvencLiveEncoder::describe() const{
-    return p_->config.hevc?(p_->config.hdr?L"NVIDIA NVENC HEVC 10bit":L"NVIDIA NVENC HEVC"):L"NVIDIA NVENC H.264";
+    return p_->config.hevc?((p_->config.hdr||p_->config.hevc)?L"NVIDIA NVENC HEVC 10bit":L"NVIDIA NVENC HEVC"):L"NVIDIA NVENC H.264";
 }
 size_t NvencLiveEncoder::inFlight() const{return size_t(p_->submitted-p_->completed);}
 size_t NvencLiveEncoder::capacity() const{return p_->outputs.size();}
@@ -76,7 +76,8 @@ bool NvencLiveEncoder::open(ID3D12Device* device,const Config& config,const std:
     if(config.hdr&&!config.hevc)return p.fail(L"HDR recording requires HEVC Main10");
     if(!config.width||!config.height||(config.width&1)||(config.height&1))
         return p.fail(std::format(L"NVENC: unsupported extent {}x{}",config.width,config.height));
-    p.format=config.hdr?NV_ENC_BUFFER_FORMAT_YUV420_10BIT:NV_ENC_BUFFER_FORMAT_NV12;
+    const bool tenBitInput=config.hdr||config.hevc;
+    p.format=tenBitInput?NV_ENC_BUFFER_FORMAT_YUV420_10BIT:NV_ENC_BUFFER_FORMAT_NV12;
     wchar_t dir[MAX_PATH]{};GetSystemDirectoryW(dir,MAX_PATH);
     const auto dllPath=std::wstring(dir)+L"\\nvEncodeAPI64.dll";
     p.dll=LoadLibraryExW(dllPath.c_str(),nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);
@@ -97,7 +98,7 @@ bool NvencLiveEncoder::open(ID3D12Device* device,const Config& config,const std:
     caps.capsToQuery=NV_ENC_CAPS_HEIGHT_MAX;p.api.nvEncGetEncodeCaps(p.encoder,codec,&caps,&maxHeight);
     if(maxWidth>0&&maxHeight>0&&(int(config.width)>maxWidth||int(config.height)>maxHeight))
         return p.fail(std::format(L"NVENC {} supports at most {}x{} (requested {}x{})",config.hevc?L"HEVC":L"H.264",maxWidth,maxHeight,config.width,config.height));
-    if(config.hdr){
+    if(tenBitInput){
         int tenBit=0;caps.capsToQuery=NV_ENC_CAPS_SUPPORT_10BIT_ENCODE;
         p.api.nvEncGetEncodeCaps(p.encoder,codec,&caps,&tenBit);
         if(!tenBit)return p.fail(L"this GPU's NVENC has no 10-bit HEVC encode");
@@ -124,30 +125,40 @@ bool NvencLiveEncoder::open(ID3D12Device* device,const Config& config,const std:
         p.api.nvEncGetEncodeCaps(p.encoder,codec,&caps,&temporal);
         if(temporal)cfg.rcParams.enableTemporalAQ=1;
     }
+    const bool hasColorRange=config.colorRange==1||config.colorRange==2;
+    const bool fullRange=config.colorRange==2;
+    const bool hasVuiColor=(config.colorPrimaries!=2&&config.colorPrimaries>=0)||(config.colorTransfer!=2&&config.colorTransfer>=0)||(config.colorSpace!=2&&config.colorSpace>=0);
     if(config.hevc){
         auto& hevc=cfg.encodeCodecConfig.hevcConfig;
         hevc.idrPeriod=cfg.gopLength;hevc.repeatSPSPPS=1;
-        auto& vui=hevc.hevcVUIParameters;
-        vui.videoSignalTypePresentFlag=1;vui.videoFormat=NV_ENC_VUI_VIDEO_FORMAT_UNSPECIFIED;vui.videoFullRangeFlag=0;vui.colourDescriptionPresentFlag=1;
-        if(config.hdr){
+        if(tenBitInput){
             cfg.profileGUID=NV_ENC_HEVC_PROFILE_MAIN10_GUID;
             hevc.inputBitDepth=hevc.outputBitDepth=NV_ENC_BIT_DEPTH_10;
-            vui.colourPrimaries=NV_ENC_VUI_COLOR_PRIMARIES_BT2020;
-            vui.transferCharacteristics=NV_ENC_VUI_TRANSFER_CHARACTERISTIC_SMPTE2084;
-            vui.colourMatrix=NV_ENC_VUI_MATRIX_COEFFS_BT2020_NCL;
-        }else{
-            vui.colourPrimaries=NV_ENC_VUI_COLOR_PRIMARIES_BT709;
-            vui.transferCharacteristics=NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709;
-            vui.colourMatrix=NV_ENC_VUI_MATRIX_COEFFS_BT709;
+        }
+        if(hasVuiColor||hasColorRange){
+            auto& vui=hevc.hevcVUIParameters;
+            vui.videoSignalTypePresentFlag=1;vui.videoFormat=NV_ENC_VUI_VIDEO_FORMAT_UNSPECIFIED;vui.videoFullRangeFlag=fullRange?1:0;
+            if(hasVuiColor){
+                vui.colourDescriptionPresentFlag=1;
+                vui.colourPrimaries=static_cast<NV_ENC_VUI_COLOR_PRIMARIES>(config.colorPrimaries>=0?config.colorPrimaries:2);
+                vui.transferCharacteristics=static_cast<NV_ENC_VUI_TRANSFER_CHARACTERISTIC>(config.colorTransfer>=0?config.colorTransfer:2);
+                vui.colourMatrix=static_cast<NV_ENC_VUI_MATRIX_COEFFS>(config.colorSpace>=0?config.colorSpace:2);
+            }
+        }
+    }else if(hasVuiColor||hasColorRange){
+        auto& h264=cfg.encodeCodecConfig.h264Config;
+        h264.idrPeriod=cfg.gopLength;h264.repeatSPSPPS=1;
+        auto& vui=h264.h264VUIParameters;
+        vui.videoSignalTypePresentFlag=1;vui.videoFormat=NV_ENC_VUI_VIDEO_FORMAT_UNSPECIFIED;vui.videoFullRangeFlag=fullRange?1:0;
+        if(hasVuiColor){
+            vui.colourDescriptionPresentFlag=1;
+            vui.colourPrimaries=static_cast<NV_ENC_VUI_COLOR_PRIMARIES>(config.colorPrimaries>=0?config.colorPrimaries:2);
+            vui.transferCharacteristics=static_cast<NV_ENC_VUI_TRANSFER_CHARACTERISTIC>(config.colorTransfer>=0?config.colorTransfer:2);
+            vui.colourMatrix=static_cast<NV_ENC_VUI_MATRIX_COEFFS>(config.colorSpace>=0?config.colorSpace:2);
         }
     }else{
         auto& h264=cfg.encodeCodecConfig.h264Config;
         h264.idrPeriod=cfg.gopLength;h264.repeatSPSPPS=1;
-        auto& vui=h264.h264VUIParameters;
-        vui.videoSignalTypePresentFlag=1;vui.videoFormat=NV_ENC_VUI_VIDEO_FORMAT_UNSPECIFIED;vui.videoFullRangeFlag=0;vui.colourDescriptionPresentFlag=1;
-        vui.colourPrimaries=NV_ENC_VUI_COLOR_PRIMARIES_BT709;
-        vui.transferCharacteristics=NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709;
-        vui.colourMatrix=NV_ENC_VUI_MATRIX_COEFFS_BT709;
     }
     NV_ENC_INITIALIZE_PARAMS init{};init.version=NV_ENC_INITIALIZE_PARAMS_VER;
     init.encodeGUID=codec;init.presetGUID=NV_ENC_PRESET_P4_GUID;init.tuningInfo=NV_ENC_TUNING_INFO_HIGH_QUALITY;

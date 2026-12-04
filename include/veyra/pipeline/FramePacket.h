@@ -167,6 +167,26 @@ struct ColorDescription {
     // Static HDR metadata in cd/m2; zero means absent/unspecified. These are
     // declarations, not measured frame peaks or dynamic Dolby Vision metadata.
     float hdrMaxCllNits = 0, hdrMaxFallNits = 0, hdrMasteringPeakNits = 0;
+    // Exact source CICP / container color codes (FFmpeg AVColor* / AVChromaLocation
+    // integer values: UNSPECIFIED defaults match FFmpeg headers) and full
+    // mastering display chromaticity/luminance so exports preserve source tags
+    // such as Display P3 without hardcoding BT.709/BT.2020/sRGB.
+    int rawColorRange = 0;          // AVCOL_RANGE_UNSPECIFIED
+    int rawColorSpace = 2;          // AVCOL_SPC_UNSPECIFIED
+    int rawColorPrimaries = 2;      // AVCOL_PRI_UNSPECIFIED
+    int rawColorTransfer = 2;       // AVCOL_TRC_UNSPECIFIED
+    int rawChromaLocation = 0;      // AVCHROMA_LOC_UNSPECIFIED
+    struct MasteringDisplayData {
+        bool hasPrimaries = false;
+        bool hasLuminance = false;
+        int32_t displayPrimariesNum[3][2] = {};
+        int32_t displayPrimariesDen[3][2] = {};
+        int32_t whitePointNum[2] = {};
+        int32_t whitePointDen[2] = {};
+        int32_t minLuminanceNum = 0, minLuminanceDen = 1;
+        int32_t maxLuminanceNum = 0, maxLuminanceDen = 1;
+    };
+    MasteringDisplayData masteringDisplay{};
     bool scRgb = false; // Explicit WGC FP16 linear BT.709, 1.0 = 80 nits.
     // Active only for Dolby Vision profile 5 base layers; see DolbyVisionP5.
     DolbyVisionP5 dolbyVisionP5;

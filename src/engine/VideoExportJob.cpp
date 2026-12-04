@@ -173,8 +173,45 @@ bool exportVideo(const std::wstring& input,const std::wstring& output,PlayerOpti
         veyra::log::info("export-timeline",std::format("source-timed export nominal={}/{} encoder={}/{} fg={} backend={} note={} (no CFR preflight or output decode verification)",rateNum,rateDen,rate.num,rate.den,options.fg?options.fgMultiplier:1,frameGenerationBackendName(options.settings.frameGenerationBackend),utf8(fgNote)));
         if(avformat_alloc_output_context2(&mux,nullptr,options.exportMedia.container==ExportContainer::Matroska?"matroska":"mp4",utf8(partial).c_str())<0||!mux)break;
         videoStream=avformat_new_stream(mux,nullptr);if(!videoStream)break;videoStream->time_base=mediaTimeBase;videoStream->avg_frame_rate=rate;
-        auto* cp=videoStream->codecpar;cp->codec_type=AVMEDIA_TYPE_VIDEO;cp->codec_id=hevc?AV_CODEC_ID_HEVC:AV_CODEC_ID_H264;cp->width=gd.workWidth;cp->height=gd.workHeight;cp->format=AV_PIX_FMT_YUV420P;cp->color_range=AVCOL_RANGE_MPEG;cp->color_space=AVCOL_SPC_BT709;cp->color_primaries=AVCOL_PRI_BT709;cp->color_trc=AVCOL_TRC_IEC61966_2_1;
-        if(gd.hdrOutput){cp->format=AV_PIX_FMT_YUV420P10LE;cp->color_space=AVCOL_SPC_BT2020_NCL;cp->color_primaries=AVCOL_PRI_BT2020;cp->color_trc=AVCOL_TRC_SMPTE2084;cp->profile=AV_PROFILE_HEVC_MAIN_10;}
+        auto* cp=videoStream->codecpar;cp->codec_type=AVMEDIA_TYPE_VIDEO;cp->codec_id=hevc?AV_CODEC_ID_HEVC:AV_CODEC_ID_H264;cp->width=gd.workWidth;cp->height=gd.workHeight;
+        // Resolve output color tags from the source video rather than hardcoding
+        // BT.709/BT.2020 or sRGB/sYCC; only override when RTX Video HDR converts SDR -> HDR PQ.
+        const auto& srcColor=info.color;
+        if(gd.convertVideoHdr()){
+            cp->color_range=AVCOL_RANGE_MPEG;cp->color_space=AVCOL_SPC_BT2020_NCL;
+            cp->color_primaries=AVCOL_PRI_BT2020;cp->color_trc=AVCOL_TRC_SMPTE2084;
+        }else{
+            cp->color_range=static_cast<AVColorRange>(srcColor.rawColorRange);
+            cp->color_space=static_cast<AVColorSpace>(srcColor.rawColorSpace);
+            cp->color_primaries=static_cast<AVColorPrimaries>(srcColor.rawColorPrimaries);
+            cp->color_trc=static_cast<AVColorTransferCharacteristic>(srcColor.rawColorTransfer);
+            cp->chroma_location=static_cast<AVChromaLocation>(srcColor.rawChromaLocation);
+            // YuvToLinearRgb converts BT.2020 SDR primaries to BT.709 linear; keep tag aligned with pixels.
+            if(!gd.hdrOutput&&srcColor.rawColorPrimaries==AVCOL_PRI_BT2020)cp->color_primaries=AVCOL_PRI_BT709;
+            // EnhanceGraph encodes HDR output (including HLG sources) as ST.2084 PQ.
+            if(gd.hdrOutput&&(cp->color_trc==AVCOL_TRC_UNSPECIFIED||cp->color_trc==AVCOL_TRC_ARIB_STD_B67))cp->color_trc=AVCOL_TRC_SMPTE2084;
+            if(gd.hdrOutput&&cp->color_space==AVCOL_SPC_UNSPECIFIED)cp->color_space=AVCOL_SPC_BT2020_NCL;
+            if(gd.hdrOutput&&cp->color_primaries==AVCOL_PRI_UNSPECIFIED)cp->color_primaries=AVCOL_PRI_BT2020;
+        }
+        cp->format=gd.hdrOutput?AV_PIX_FMT_YUV420P10LE:AV_PIX_FMT_YUV420P;
+        if(gd.hdrOutput&&hevc)cp->profile=AV_PROFILE_HEVC_MAIN_10;
+        // Preserve full source mastering display color volume (including Display P3 / BT.2020 coordinates & min/max nits).
+        if(gd.hdrInput&&gd.hdrOutput&&(srcColor.masteringDisplay.hasPrimaries||srcColor.masteringDisplay.hasLuminance)){
+            if(auto* side=av_packet_side_data_new(&cp->coded_side_data,&cp->nb_coded_side_data,AV_PKT_DATA_MASTERING_DISPLAY_METADATA,sizeof(AVMasteringDisplayMetadata),0)){
+                auto* md=reinterpret_cast<AVMasteringDisplayMetadata*>(side->data);
+                *md={};
+                md->has_primaries=srcColor.masteringDisplay.hasPrimaries?1:0;
+                if(md->has_primaries){
+                    for(int i=0;i<3;++i){for(int j=0;j<2;++j)md->display_primaries[i][j]=AVRational{srcColor.masteringDisplay.displayPrimariesNum[i][j],srcColor.masteringDisplay.displayPrimariesDen[i][j]};}
+                    for(int j=0;j<2;++j)md->white_point[j]=AVRational{srcColor.masteringDisplay.whitePointNum[j],srcColor.masteringDisplay.whitePointDen[j]};
+                }
+                md->has_luminance=srcColor.masteringDisplay.hasLuminance?1:0;
+                if(md->has_luminance){
+                    md->min_luminance=AVRational{srcColor.masteringDisplay.minLuminanceNum,srcColor.masteringDisplay.minLuminanceDen};
+                    md->max_luminance=AVRational{srcColor.masteringDisplay.maxLuminanceNum,srcColor.masteringDisplay.maxLuminanceDen};
+                }
+            }else failureReason=L"无法写入显示主色元数据";
+        }
         // Plan v5.3: this exporter cannot recompute content light levels (that
         // needs a full pre-pass before the header is written), so the source
         // declaration is carried into the 'clli' box verbatim and the graded case
@@ -216,6 +253,7 @@ bool exportVideo(const std::wstring& input,const std::wstring& output,PlayerOpti
         // Must drain before rate/writeAudioUntil/writer leave scope, including cancel/error.
         struct EncoderCloser {std::unique_ptr<sink::VideoEncoder>& encoder;~EncoderCloser(){encoder.reset();}} closer{encoder};
         sink::EncoderConfig encoderConfig;encoderConfig.hevc=hevc;encoderConfig.fpsNum=unsigned(rate.num);encoderConfig.fpsDen=unsigned(rate.den);encoderConfig.bitrateMbps=options.settings.exportBitrateMbps;encoderConfig.rateControl=options.exportRateControl;
+        encoderConfig.colorRange=int(cp->color_range);encoderConfig.colorSpace=int(cp->color_space);encoderConfig.colorPrimaries=int(cp->color_primaries);encoderConfig.colorTransfer=int(cp->color_trc);
         std::wstring encoderDetail;
         encoder=sink::openVideoEncoder(ctx,ring,graph,encoderConfig,writer,encoderDetail);
         if(!encoder){
@@ -224,6 +262,9 @@ bool exportVideo(const std::wstring& input,const std::wstring& output,PlayerOpti
             veyra::log::error("export","no usable video encoder for this adapter/codec");
             break;
         }
+        const bool tenBitEncoded=(hevc&&encoder->backend()==sink::EncoderBackend::Nvenc)||gd.hdrOutput;
+        cp->format=tenBitEncoded?AV_PIX_FMT_YUV420P10LE:AV_PIX_FMT_YUV420P;
+        if(hevc&&tenBitEncoded)cp->profile=AV_PROFILE_HEVC_MAIN_10;
         encoderName=encoder->describe();
         veyra::log::info("export",std::format("encoder={} codec={} rateControl={} bitrateMbps={} rate={}/{}",std::string(sink::encoderBackendName(encoder->backend())),hevc?"HEVC":"H264",std::string(sink::exportRateControlName(encoderConfig.rateControl)),encoderConfig.bitrateMbps,rate.num,rate.den));
         auto headers=encoder->headers();cp->extradata=static_cast<uint8_t*>(av_mallocz(headers.size()+AV_INPUT_BUFFER_PADDING_SIZE));if(!cp->extradata)break;memcpy(cp->extradata,headers.data(),headers.size());cp->extradata_size=int(headers.size());

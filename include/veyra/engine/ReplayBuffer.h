@@ -31,7 +31,9 @@ public:
     struct VideoFormat {
         uint32_t width=0,height=0,hdrMode=0,fps=60;
         bool hevc=false;
+        bool tenBit=false;
         bool cfr=false;
+        int colorRange=0,colorSpace=2,colorPrimaries=2,colorTransfer=2;
         std::vector<uint8_t> extradata;   // Annex B parameter sets
     };
     struct AudioFormat {

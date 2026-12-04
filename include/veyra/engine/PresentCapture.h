@@ -21,6 +21,10 @@ public:
         bool generated=false;
         uint32_t nativeWidth=0,nativeHeight=0; // Source extent, independent of real-time internal resolution.
         bool highQuality=false;
+        int colorRange=0;                // AVCOL_RANGE_UNSPECIFIED
+        int colorSpace=2;                // AVCOL_SPC_UNSPECIFIED
+        int colorPrimaries=2;            // AVCOL_PRI_UNSPECIFIED
+        int colorTransfer=2;             // AVCOL_TRC_UNSPECIFIED
     };
     virtual ~PresentCapture()=default;
     virtual bool needsFrame() const {return false;}

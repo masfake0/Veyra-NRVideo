@@ -10,12 +10,27 @@ namespace veyra::pipeline {
 inline ColorDescription resolveFrameColor(const AVFrame& frame,ColorDescription c={}){
     if(const auto* data=av_frame_get_side_data(&frame,AV_FRAME_DATA_MASTERING_DISPLAY_METADATA);data&&data->size>=sizeof(AVMasteringDisplayMetadata)){
         const auto* m=reinterpret_cast<const AVMasteringDisplayMetadata*>(data->data);
-        if(m->has_luminance&&m->max_luminance.den>0){const double n=av_q2d(m->max_luminance);if(n>0&&n<=10000)c.hdrMasteringPeakNits=float(n);}
+        if(m->has_primaries){
+            c.masteringDisplay.hasPrimaries=true;
+            for(int i=0;i<3;++i){for(int j=0;j<2;++j){c.masteringDisplay.displayPrimariesNum[i][j]=m->display_primaries[i][j].num;c.masteringDisplay.displayPrimariesDen[i][j]=m->display_primaries[i][j].den;}}
+            for(int j=0;j<2;++j){c.masteringDisplay.whitePointNum[j]=m->white_point[j].num;c.masteringDisplay.whitePointDen[j]=m->white_point[j].den;}
+        }
+        if(m->has_luminance&&m->max_luminance.den>0){
+            c.masteringDisplay.hasLuminance=true;
+            c.masteringDisplay.minLuminanceNum=m->min_luminance.num;c.masteringDisplay.minLuminanceDen=m->min_luminance.den;
+            c.masteringDisplay.maxLuminanceNum=m->max_luminance.num;c.masteringDisplay.maxLuminanceDen=m->max_luminance.den;
+            const double n=av_q2d(m->max_luminance);if(n>0&&n<=10000)c.hdrMasteringPeakNits=float(n);
+        }
     }
     if(const auto* data=av_frame_get_side_data(&frame,AV_FRAME_DATA_CONTENT_LIGHT_LEVEL);data&&data->size>=sizeof(AVContentLightMetadata)){
         const auto* m=reinterpret_cast<const AVContentLightMetadata*>(data->data);
         if(m->MaxCLL>0&&m->MaxCLL<=10000&&m->MaxFALL<=m->MaxCLL){c.hdrMaxCllNits=float(m->MaxCLL);c.hdrMaxFallNits=float(m->MaxFALL);}
     }
+    if(frame.chroma_location!=AVCHROMA_LOC_UNSPECIFIED)c.rawChromaLocation=int(frame.chroma_location);
+    if(frame.color_range!=AVCOL_RANGE_UNSPECIFIED)c.rawColorRange=int(frame.color_range);
+    if(frame.colorspace!=AVCOL_SPC_UNSPECIFIED)c.rawColorSpace=int(frame.colorspace);
+    if(frame.color_primaries!=AVCOL_PRI_UNSPECIFIED)c.rawColorPrimaries=int(frame.color_primaries);
+    if(frame.color_trc!=AVCOL_TRC_UNSPECIFIED)c.rawColorTransfer=int(frame.color_trc);
     switch(frame.chroma_location){
     case AVCHROMA_LOC_LEFT:c.chromaLocation=ChromaLocation::Left;break;
     case AVCHROMA_LOC_CENTER:c.chromaLocation=ChromaLocation::Center;break;

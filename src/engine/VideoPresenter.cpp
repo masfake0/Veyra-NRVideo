@@ -577,7 +577,19 @@ bool VideoPresenter::present(gfx::D3D12DeviceContext& ctx,gfx::CommandSlotRing& 
     struct CaptureGuard{PresentCapture* capture;bool& recorded;~CaptureGuard(){if(recorded&&capture)capture->discarded();}} captureGuard{capture_,captureRecorded};
     if(capture_){
         const uint32_t hdrMode=graph.hdrOutput()?(graph.hdr10Output()?2u:1u):0u;
-        captureRecorded=capture_->record(list,{source,graph.outputFormat(),graph.workWidth(),graph.workHeight(),hdrMode,graph.outputDitherStep(),generated,graph.sourceWidth(),graph.sourceHeight(),graph.highQualityPresentation()});
+        const auto& srcColor=graph.sourceColor();
+        int cRange=srcColor.rawColorRange,cSpace=srcColor.rawColorSpace,cPrim=srcColor.rawColorPrimaries,cTrc=srcColor.rawColorTransfer;
+        if(graph.videoHdrActive()){
+            cRange=1;cSpace=9;cPrim=9;cTrc=16; // AVCOL_RANGE_MPEG, BT2020_NCL, BT2020, SMPTE2084
+        }else if(graph.hdrOutput()){
+            if(cRange==0)cRange=1;
+            if(cSpace==2)cSpace=9;
+            if(cPrim==2)cPrim=9;
+            if(cTrc==2||cTrc==18)cTrc=16; // HLG is encoded as PQ by HdrEncodePq
+        }else{
+            if(cPrim==9)cPrim=1; // YuvToLinearRgb converts BT.2020 SDR to BT.709 linear
+        }
+        captureRecorded=capture_->record(list,{source,graph.outputFormat(),graph.workWidth(),graph.workHeight(),hdrMode,graph.outputDitherStep(),generated,graph.sourceWidth(),graph.sourceHeight(),graph.highQualityPresentation(),cRange,cSpace,cPrim,cTrc});
     }
     // Interpolation region for the XeSS present-sink FG backend.
     // It must follow the PresentBlit view mapping (contain * zoom, view

@@ -107,16 +107,15 @@ std::wstring uniqueFile(const std::wstring& directory,const std::wstring& base){
 }
 
 // The picture of a recording and of a saved replay.
-bool setVideoParameters(AVCodecParameters* par,uint32_t width,uint32_t height,uint32_t hdrMode,bool hevc,const std::vector<uint8_t>& extradata){
-    const bool hdr=hdrMode!=0;
+bool setVideoParameters(AVCodecParameters* par,uint32_t width,uint32_t height,bool tenBit,bool hevc,int colorRange,int colorSpace,int colorPrimaries,int colorTransfer,const std::vector<uint8_t>& extradata){
     par->codec_type=AVMEDIA_TYPE_VIDEO;par->codec_id=hevc?AV_CODEC_ID_HEVC:AV_CODEC_ID_H264;
     par->width=int(width);par->height=int(height);
-    par->format=hdr?AV_PIX_FMT_YUV420P10LE:AV_PIX_FMT_YUV420P;
-    par->color_range=AVCOL_RANGE_MPEG;
-    par->color_space=hdr?AVCOL_SPC_BT2020_NCL:AVCOL_SPC_BT709;
-    par->color_primaries=hdr?AVCOL_PRI_BT2020:AVCOL_PRI_BT709;
-    par->color_trc=hdr?AVCOL_TRC_SMPTE2084:AVCOL_TRC_BT709;
-    if(hdr)par->profile=AV_PROFILE_HEVC_MAIN_10;
+    par->format=tenBit?AV_PIX_FMT_YUV420P10LE:AV_PIX_FMT_YUV420P;
+    par->color_range=static_cast<AVColorRange>(colorRange);
+    par->color_space=static_cast<AVColorSpace>(colorSpace);
+    par->color_primaries=static_cast<AVColorPrimaries>(colorPrimaries);
+    par->color_trc=static_cast<AVColorTransferCharacteristic>(colorTransfer);
+    if(tenBit&&hevc)par->profile=AV_PROFILE_HEVC_MAIN_10;
     par->extradata=static_cast<uint8_t*>(av_mallocz(extradata.size()+AV_INPUT_BUFFER_PADDING_SIZE));
     if(!par->extradata)return false;
     std::memcpy(par->extradata,extradata.data(),extradata.size());par->extradata_size=int(extradata.size());
@@ -387,7 +386,7 @@ bool writeReplayFile(const std::wstring& path,const ReplayBuffer::Clip& clip,std
     const AVRational videoBase{1,clip.video.cfr?int(clip.video.fps):1000000};
     video->time_base=videoBase;
     video->avg_frame_rate=AVRational{int(std::max(1u,clip.video.fps)),1};
-    if(!setVideoParameters(video->codecpar,clip.video.width,clip.video.height,clip.video.hdrMode,clip.video.hevc,clip.video.extradata))
+    if(!setVideoParameters(video->codecpar,clip.video.width,clip.video.height,clip.video.tenBit,clip.video.hevc,clip.video.colorRange,clip.video.colorSpace,clip.video.colorPrimaries,clip.video.colorTransfer,clip.video.extradata))
         return fail(L"无法写入回放文件头");
     std::vector<AVStream*> audio;
     for(const auto& format:clip.audio){
@@ -452,7 +451,9 @@ struct LiveRecorder::Segment final : sink::RecordingAudioSink, MicrophoneSink {
     uint32_t sourceWidth=0,sourceHeight=0;
     uint32_t width=0,height=0,hdrMode=0,fps=60,bitrateMbps=20,vendor=0;
     uint32_t multipass=0;bool psychoAq=false;   // NVENC tuning (RecordingSettings)
-    bool hevc=false,nvenc=false,cfr=false;
+    bool hevc=false,nvenc=false,cfr=false,tenBit=false;
+    int colorRange=0,colorSpace=2,colorPrimaries=2,colorTransfer=2;
+    uint32_t shaderColorFlags=0;
     bool sound=false,microphone=false,microphoneTrack=false; // what the sound tracks take
     std::atomic<bool> audio{false};             // the file (or buffer) has sound tracks
     std::wstring path;                          // a recording's file
@@ -583,14 +584,19 @@ struct LiveRecorder::Segment final : sink::RecordingAudioSink, MicrophoneSink {
         if(!convert.loadShader("RgbToNv12.dxil",shader)||!convert.create(device.Get(),shader,kSlots+2,1,2)){reason=L"录制转换着色器加载失败";return false;}
         if(!stager.initialize(device.Get(),kSlots)){reason=L"录制描述符分配失败";return false;}
         const bool hdr=hdrMode!=0;
-        y=pipeline::makeTexture(device.Get(),width,height,hdr?DXGI_FORMAT_R16_UNORM:DXGI_FORMAT_R8_UNORM,true);
-        uv=pipeline::makeTexture(device.Get(),width/2,height/2,hdr?DXGI_FORMAT_R16G16_UNORM:DXGI_FORMAT_R8G8_UNORM,true);
+        const bool useTenBit=hdr||(hevc&&nvenc);
+        tenBit=useTenBit;
+        const bool fullRange=colorRange==2;
+        const uint32_t matrixSel=(colorSpace==5||colorSpace==6)?2u:(colorSpace==9||colorSpace==10)?3u:(colorSpace==1)?1u:0u;
+        shaderColorFlags=matrixSel|(fullRange?4u:0u);
+        y=pipeline::makeTexture(device.Get(),width,height,useTenBit?DXGI_FORMAT_R16_UNORM:DXGI_FORMAT_R8_UNORM,true);
+        uv=pipeline::makeTexture(device.Get(),width/2,height/2,useTenBit?DXGI_FORMAT_R16G16_UNORM:DXGI_FORMAT_R8G8_UNORM,true);
         if(!y||!uv){reason=L"录制显存分配失败";return false;}
-        pipeline::makeUav(device.Get(),y.Get(),hdr?DXGI_FORMAT_R16_UNORM:DXGI_FORMAT_R8_UNORM,pipeline::cpuHandleOf(convert,kSlots));
-        pipeline::makeUav(device.Get(),uv.Get(),hdr?DXGI_FORMAT_R16G16_UNORM:DXGI_FORMAT_R8G8_UNORM,pipeline::cpuHandleOf(convert,kSlots+1));
+        pipeline::makeUav(device.Get(),y.Get(),useTenBit?DXGI_FORMAT_R16_UNORM:DXGI_FORMAT_R8_UNORM,pipeline::cpuHandleOf(convert,kSlots));
+        pipeline::makeUav(device.Get(),uv.Get(),useTenBit?DXGI_FORMAT_R16G16_UNORM:DXGI_FORMAT_R8G8_UNORM,pipeline::cpuHandleOf(convert,kSlots+1));
         for(auto& slot:slots){
             if(nvenc){
-                slot.nv12=pipeline::makeTexture(device.Get(),width,height,hdr?DXGI_FORMAT_P010:DXGI_FORMAT_NV12,false);
+                slot.nv12=pipeline::makeTexture(device.Get(),width,height,useTenBit?DXGI_FORMAT_P010:DXGI_FORMAT_NV12,false);
                 if(!slot.nv12){reason=L"录制显存分配失败";return false;}
                 continue;
             }
@@ -648,8 +654,11 @@ struct LiveRecorder::Segment final : sink::RecordingAudioSink, MicrophoneSink {
         list->ResourceBarrier(1,&source);
         states.transition(list,y.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         states.transition(list,uv.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        const float constants[8]={std::bit_cast<float>(width),std::bit_cast<float>(height),std::bit_cast<float>(hdrMode),frame.ditherStep,
-            std::bit_cast<float>(sourceWidth),std::bit_cast<float>(sourceHeight),0,0};
+        float dither=frame.ditherStep;
+        if(tenBit&&hdrMode==0&&dither>0.0f)dither*=255.0f/1023.0f;
+        const uint32_t shaderMode=hdrMode?hdrMode:(tenBit?3u:0u);
+        const float constants[8]={std::bit_cast<float>(width),std::bit_cast<float>(height),std::bit_cast<float>(shaderMode),dither,
+            std::bit_cast<float>(sourceWidth),std::bit_cast<float>(sourceHeight),std::bit_cast<float>(shaderColorFlags),0};
         convert.bind(list,constants,pipeline::gpuHandleOf(convert,UINT(index)).ptr,pipeline::gpuHandleOf(convert,kSlots).ptr);
         list->Dispatch((width+15)/16,(height+15)/16,1);
         states.uavBarrier(list,y.Get());states.uavBarrier(list,uv.Get());
@@ -800,6 +809,7 @@ struct LiveRecorder::Segment final : sink::RecordingAudioSink, MicrophoneSink {
         sink::NvencLiveEncoder::Config config;
         config.width=width;config.height=height;config.hevc=hevc;config.hdr=hdrMode!=0;config.fps=fps;config.bitrateMbps=bitrateMbps;
         config.multipass=multipass;config.psychoAq=psychoAq;
+        config.colorRange=colorRange;config.colorSpace=colorSpace;config.colorPrimaries=colorPrimaries;config.colorTransfer=colorTransfer;
         std::vector<ID3D12Resource*> inputs;for(auto& slot:slots)inputs.push_back(slot.nv12.Get());
         bool opened=encoder.open(device.Get(),config,inputs);
         if(!opened&&(config.multipass||config.psychoAq)){
@@ -964,7 +974,7 @@ struct LiveRecorder::Segment final : sink::RecordingAudioSink, MicrophoneSink {
         if(!videoStream){fail(L"无法创建录制视频流");return false;}
         videoStream->time_base=AVRational{1,cfr?int(fps):1000000};
         videoStream->avg_frame_rate=AVRational{int(fps),1};
-        if(!setVideoParameters(videoStream->codecpar,width,height,hdrMode,hevc,extradata)){fail(L"无法写入录制文件头");return false;}
+        if(!setVideoParameters(videoStream->codecpar,width,height,tenBit,hevc,colorRange,colorSpace,colorPrimaries,colorTransfer,extradata)){fail(L"无法写入录制文件头");return false;}
         for(unsigned i=0;i<trackCount;++i){
             const auto& track=tracks[i];
             auto* stream=avformat_new_stream(mux,nullptr);
@@ -1032,7 +1042,9 @@ struct LiveRecorder::Segment final : sink::RecordingAudioSink, MicrophoneSink {
     bool openReplay(std::vector<uint8_t> extradata){
         openSound();
         ReplayBuffer::VideoFormat format;
-        format.width=width;format.height=height;format.hdrMode=hdrMode;format.fps=fps;format.hevc=hevc;format.cfr=cfr;format.extradata=std::move(extradata);
+        format.width=width;format.height=height;format.hdrMode=hdrMode;format.tenBit=tenBit;format.fps=fps;format.hevc=hevc;format.cfr=cfr;
+        format.colorRange=colorRange;format.colorSpace=colorSpace;format.colorPrimaries=colorPrimaries;format.colorTransfer=colorTransfer;
+        format.extradata=std::move(extradata);
         std::vector<ReplayBuffer::AudioFormat> sounds;
         for(unsigned i=0;i<trackCount;++i)sounds.push_back({tracks[i].parameters,tracks[i].name});
         replay->setFormat(std::move(format),std::move(sounds));
@@ -1495,6 +1507,8 @@ bool LiveRecorder::record(ID3D12GraphicsCommandList* list,const Frame& frame){
         if(frame.width<16||frame.height<16)
             return fail(std::format(L"当前画面尺寸 {}×{} 无法录制",frame.width,frame.height));
         segment->sourceWidth=frame.width;segment->sourceHeight=frame.height;segment->hdrMode=frame.hdrMode;
+        segment->colorRange=frame.colorRange;segment->colorSpace=frame.colorSpace;
+        segment->colorPrimaries=frame.colorPrimaries;segment->colorTransfer=frame.colorTransfer;
         // NV12/P010 need even extents. The converter extends the last column or row.
         segment->width=(frame.width+1u)&~1u;
         segment->height=(frame.height+1u)&~1u;

@@ -809,14 +809,29 @@ pipeline::ColorDescription MediaFileSource::parseColor(const AVCodecParameters* 
     // expansion and YUV matrix conversion. Match the working decode to the
     // sink encode; don't apply a reference-monitor gamma adjustment here.
     cd.preserveSdrCodeValues = true;
+    cd.rawColorRange = int(params->color_range);
+    cd.rawColorSpace = int(params->color_space);
+    cd.rawColorPrimaries = int(params->color_primaries);
+    cd.rawColorTransfer = int(params->color_trc);
+    cd.rawChromaLocation = int(params->chroma_location);
     if(const auto* data=av_packet_side_data_get(params->coded_side_data,params->nb_coded_side_data,AV_PKT_DATA_MASTERING_DISPLAY_METADATA);data&&data->size>=sizeof(AVMasteringDisplayMetadata)){
         const auto* m=reinterpret_cast<const AVMasteringDisplayMetadata*>(data->data);
-        if(m->has_luminance&&m->max_luminance.den>0)cd.hdrMasteringPeakNits=float(av_q2d(m->max_luminance));
+        if(m->has_primaries){
+            cd.masteringDisplay.hasPrimaries=true;
+            for(int i=0;i<3;++i){for(int j=0;j<2;++j){cd.masteringDisplay.displayPrimariesNum[i][j]=m->display_primaries[i][j].num;cd.masteringDisplay.displayPrimariesDen[i][j]=m->display_primaries[i][j].den;}}
+            for(int j=0;j<2;++j){cd.masteringDisplay.whitePointNum[j]=m->white_point[j].num;cd.masteringDisplay.whitePointDen[j]=m->white_point[j].den;}
+        }
+        if(m->has_luminance&&m->max_luminance.den>0){
+            cd.masteringDisplay.hasLuminance=true;
+            cd.masteringDisplay.minLuminanceNum=m->min_luminance.num;cd.masteringDisplay.minLuminanceDen=m->min_luminance.den;
+            cd.masteringDisplay.maxLuminanceNum=m->max_luminance.num;cd.masteringDisplay.maxLuminanceDen=m->max_luminance.den;
+            cd.hdrMasteringPeakNits=float(av_q2d(m->max_luminance));
+        }
     }
     if(const auto* data=av_packet_side_data_get(params->coded_side_data,params->nb_coded_side_data,AV_PKT_DATA_CONTENT_LIGHT_LEVEL);data&&data->size>=sizeof(AVContentLightMetadata)){
         const auto* m=reinterpret_cast<const AVContentLightMetadata*>(data->data);cd.hdrMaxCllNits=float(m->MaxCLL);cd.hdrMaxFallNits=float(m->MaxFALL);
     }
-    AVFrame metadata{};metadata.format=params->format;metadata.height=info_.height;metadata.color_range=params->color_range;metadata.colorspace=params->color_space;metadata.color_trc=params->color_trc;
+    AVFrame metadata{};metadata.format=params->format;metadata.height=info_.height;metadata.color_range=params->color_range;metadata.colorspace=params->color_space;metadata.color_trc=params->color_trc;metadata.color_primaries=params->color_primaries;metadata.chroma_location=params->chroma_location;
     return pipeline::resolveFrameColor(metadata,cd);
 }
 

@@ -62,6 +62,12 @@ struct EncoderConfig {
     // inside the playback loop and keeps this short so a slow GPU cannot
     // stall playback behind the recorder.
     uint32_t drainTimeoutMs=10000;
+    // Resolved output CICP color tags (FFmpeg AVColor* integer values).
+    // 2 = AVCOL_*_UNSPECIFIED; range: 0 = unspecified, 1 = limited, 2 = full.
+    int colorRange=0;
+    int colorSpace=2;
+    int colorPrimaries=2;
+    int colorTransfer=2;
 };
 
 class VideoEncoder {

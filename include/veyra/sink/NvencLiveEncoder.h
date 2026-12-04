@@ -23,6 +23,10 @@ public:
         uint32_t bitrateMbps=20; // VBR target
         uint32_t multipass=0;    // 0 off, 1 two-pass at quarter resolution, 2 at full resolution
         bool psychoAq=false;     // spatial AQ, plus temporal AQ where the GPU supports it
+        int colorRange=0;        // AVCOL_RANGE_UNSPECIFIED
+        int colorSpace=2;        // AVCOL_SPC_UNSPECIFIED
+        int colorPrimaries=2;    // AVCOL_PRI_UNSPECIFIED
+        int colorTransfer=2;     // AVCOL_TRC_UNSPECIFIED
     };
     struct Packet {
         std::vector<uint8_t> data;
