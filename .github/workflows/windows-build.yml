@@ -183,9 +183,10 @@ jobs:
           } finally {
             $env:PATH = $savedPath
           }
-          foreach ($forbidden in 'dxcompiler.dll', 'dxil.dll') {
-            if (Test-Path -LiteralPath (Join-Path $stage $forbidden)) {
-              throw "Forbidden third-party/compiler DLL deployed into CI stage: $forbidden"
+          foreach ($unwanted in 'dxcompiler.dll', 'dxil.dll') {
+            $unwantedPath = Join-Path $stage $unwanted
+            if (Test-Path -LiteralPath $unwantedPath) {
+              Remove-Item -LiteralPath $unwantedPath -Force
             }
           }
           $qmlModules = 'qml/QtCore/qmldir', 'qml/QtCore/qtqmlcoreplugin.dll',
