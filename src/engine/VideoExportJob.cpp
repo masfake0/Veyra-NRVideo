@@ -438,6 +438,8 @@ bool exportVideo(const std::wstring& input,const std::wstring& output,PlayerOpti
                 if(!encodeAt(real.lease->slot,false,pts)){error=true;break;}
                 real.lease->consumerFence=ring.lastSignaledValue();lastReal=real.lease;
                 consumerFence=real.lease->consumerFence;
+            }else{
+                lastReal=std::move(out.omittedRealLease);
             }
             if(asyncNvenc){
                 pendingFrames.push_back({std::move(out),consumerFence,sourceCount,readyStart});

@@ -737,6 +737,7 @@ public:
                 fenceComplete(genFenceObject.Get(),genFenceValue);
         }
         uint64_t realFrameIndex = 0;
+        std::shared_ptr<FrameLease> omittedRealLease;
         bool passthrough = false;          // VEYRA_GRAPH_OFF: metadata only, no GPU work
     };
 
