@@ -46,11 +46,12 @@ constexpr bool displayFgMultiplierSelectable(FrameGenerationBackend backend,unsi
 // 0 = no suggestion, 1 = turn generation off, otherwise a lower multiplier.
 // queued: presents above the refresh wait or are dropped (VSync) instead of
 // being replaced (Automatic). Unknown rates suggest nothing.
-inline unsigned displayFgSuggestion(FrameGenerationBackend backend,unsigned requested,double contentFps,double refreshHz,bool queued=false){
+inline unsigned displayFgSuggestion(FrameGenerationBackend backend,unsigned requested,double contentFps,double refreshHz,bool queued=false,bool fiveHalves=false){
     if(requested<2||!std::isfinite(contentFps)||!std::isfinite(refreshHz)||contentFps<=0||refreshHz<=0)return 0;
-    if(contentFps*requested<=refreshHz*kDisplayFgFitTolerance)return 0;
+    const double effective=(fiveHalves&&requested==5&&backend==FrameGenerationBackend::Vfg)?2.5:double(requested);
+    if(contentFps*effective<=refreshHz*kDisplayFgFitTolerance)return 0;
     if(contentFps>=refreshHz*kDisplayFgFillRatio)return 1;
-    for(unsigned m=requested-1;m>=2;--m)
+    for(unsigned m=(fiveHalves?2u:requested-1);m>=2;--m)
         if(displayFgMultiplierSelectable(backend,m)&&contentFps*m<=refreshHz*kDisplayFgFitTolerance)return m;
     if(queued)return 1;
     return requested>2&&displayFgMultiplierSelectable(backend,2)?2:0;

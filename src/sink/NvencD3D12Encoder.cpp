@@ -91,38 +91,49 @@ bool NvencD3D12Encoder::open(gfx::D3D12DeviceContext& ctx,gfx::CommandSlotRing& 
     }
     if(p.tenBit){int supported=0;caps.capsToQuery=NV_ENC_CAPS_SUPPORT_10BIT_ENCODE;p.check(p.api.nvEncGetEncodeCaps(p.encoder,codec,&caps,&supported),"10bit support");if(!supported)return p.fail(L"GPU NVENC does not support 10-bit HEVC encode");}
     NV_ENC_PRESET_CONFIG preset{};preset.version=NV_ENC_PRESET_CONFIG_VER;preset.presetCfg.version=NV_ENC_CONFIG_VER;
-    if(!p.check(p.api.nvEncGetEncodePresetConfigEx(p.encoder,codec,NV_ENC_PRESET_P4_GUID,NV_ENC_TUNING_INFO_LOW_LATENCY,&preset),"GetPreset"))return false;
-    preset.presetCfg.frameIntervalP=1;preset.presetCfg.gopLength=120;preset.presetCfg.rcParams.enableLookahead=0;
-    // The low-latency preset can carry an infinite IDR period. Changing only
+    if(!p.check(p.api.nvEncGetEncodePresetConfigEx(p.encoder,codec,NV_ENC_PRESET_P7_GUID,NV_ENC_TUNING_INFO_HIGH_QUALITY,&preset),"GetPreset"))return false;
+    // Offline Export targets maximum quality (P7 + HIGH_QUALITY) while keeping
+    // IPPP frame order (no B-frames/lookahead) so the 4-slot D3D12 queue stays
+    // strictly display-ordered, and keeps Spatial/Temporal AQ off to preserve raw film grain.
+    const uint32_t approxFps=fpsDen?static_cast<uint32_t>((uint64_t(fpsNum)+fpsDen/2)/fpsDen):30u;
+    const uint32_t dynamicGop=std::clamp(approxFps*3u,60u,300u);
+    preset.presetCfg.frameIntervalP=1;preset.presetCfg.gopLength=dynamicGop;
+    preset.presetCfg.rcParams.enableLookahead=0;
+    preset.presetCfg.rcParams.enableAQ=0;
+    preset.presetCfg.rcParams.enableTemporalAQ=0;
+    // The preset can carry an infinite IDR period. Changing only
     // gopLength then creates periodic non-IDR I/CRA pictures, leaving the muxer
     // with only the initial sync sample. Override the active codec union member.
     auto& idrPeriod=hevc?preset.presetCfg.encodeCodecConfig.hevcConfig.idrPeriod:preset.presetCfg.encodeCodecConfig.h264Config.idrPeriod;
     const uint32_t presetIdrPeriod=idrPeriod;
     idrPeriod=preset.presetCfg.gopLength;
-    veyra::log::info("nvenc",std::format("random access codec={} presetIdrPeriod={} gopLength={} idrPeriod={}",hevc?"HEVC":"H264",presetIdrPeriod,preset.presetCfg.gopLength,idrPeriod));
+    veyra::log::info("nvenc",std::format("random access codec={} preset=P7-HQ presetIdrPeriod={} gopLength={} idrPeriod={} aq=0 lookahead=0",hevc?"HEVC":"H264",presetIdrPeriod,preset.presetCfg.gopLength,idrPeriod));
     if(config.rateControl==ExportRateControl::Cbr){
         const uint32_t bitsPerSecond=p.bitrateMbps*1000000u;
         preset.presetCfg.rcParams.rateControlMode=NV_ENC_PARAMS_RC_CBR;
+        preset.presetCfg.rcParams.multiPass=NV_ENC_TWO_PASS_FULL_RESOLUTION;
         preset.presetCfg.rcParams.averageBitRate=bitsPerSecond;
         preset.presetCfg.rcParams.maxBitRate=bitsPerSecond;
         preset.presetCfg.rcParams.vbvBufferSize=bitsPerSecond/2;
         preset.presetCfg.rcParams.vbvInitialDelay=preset.presetCfg.rcParams.vbvBufferSize;
-        veyra::log::info("nvenc",std::format("rate control CBR target={}Mbps",p.bitrateMbps));
+        veyra::log::info("nvenc",std::format("rate control CBR target={}Mbps twoPass=full",p.bitrateMbps));
     }else if(config.rateControl==ExportRateControl::Vbr){
         // Explicit user bitrate: VBR with the target as both average and peak,
         // which is what "编码码率" means to users (the VBV cap keeps peaks
         // bounded so the average is actually met).
         const uint32_t bitsPerSecond=p.bitrateMbps*1000000u;
         preset.presetCfg.rcParams.rateControlMode=NV_ENC_PARAMS_RC_VBR;
+        preset.presetCfg.rcParams.multiPass=NV_ENC_TWO_PASS_FULL_RESOLUTION;
         preset.presetCfg.rcParams.averageBitRate=bitsPerSecond;
         preset.presetCfg.rcParams.maxBitRate=bitsPerSecond;
         // Half-second VBV: long enough for VBR to actually spend the requested
         // budget on complex scenes, short enough that the peak stays bounded.
         preset.presetCfg.rcParams.vbvBufferSize=bitsPerSecond/2;
         preset.presetCfg.rcParams.vbvInitialDelay=preset.presetCfg.rcParams.vbvBufferSize;
-        veyra::log::info("nvenc",std::format("rate control VBR target={}Mbps bufferBits={}",p.bitrateMbps,preset.presetCfg.rcParams.vbvBufferSize));
+        veyra::log::info("nvenc",std::format("rate control VBR target={}Mbps bufferBits={} twoPass=full",p.bitrateMbps,preset.presetCfg.rcParams.vbvBufferSize));
     }else{
         preset.presetCfg.rcParams.rateControlMode=NV_ENC_PARAMS_RC_CONSTQP;
+        preset.presetCfg.rcParams.multiPass=NV_ENC_MULTI_PASS_DISABLED;
         preset.presetCfg.rcParams.constQP={20,22,22};
     }
     const bool hasColorRange=config.colorRange==1||config.colorRange==2;
@@ -158,7 +169,7 @@ bool NvencD3D12Encoder::open(gfx::D3D12DeviceContext& ctx,gfx::CommandSlotRing& 
             vui.colourMatrix=static_cast<NV_ENC_VUI_MATRIX_COEFFS>(config.colorSpace>=0?config.colorSpace:2);
         }
     }
-    NV_ENC_INITIALIZE_PARAMS init{};init.version=NV_ENC_INITIALIZE_PARAMS_VER;init.encodeGUID=codec;init.presetGUID=NV_ENC_PRESET_P4_GUID;init.tuningInfo=NV_ENC_TUNING_INFO_LOW_LATENCY;
+    NV_ENC_INITIALIZE_PARAMS init{};init.version=NV_ENC_INITIALIZE_PARAMS_VER;init.encodeGUID=codec;init.presetGUID=NV_ENC_PRESET_P7_GUID;init.tuningInfo=NV_ENC_TUNING_INFO_HIGH_QUALITY;
     init.encodeWidth=p.w;init.encodeHeight=p.h;init.darWidth=p.w;init.darHeight=p.h;init.frameRateNum=fpsNum;init.frameRateDen=fpsDen;init.enablePTD=1;init.encodeConfig=&preset.presetCfg;init.maxEncodeWidth=p.w;init.maxEncodeHeight=p.h;
     init.bufferFormat=p.inputFormat;
     if(!p.check(p.api.nvEncInitializeEncoder(p.encoder,&init),"InitializeEncoder"))return false;

@@ -19,6 +19,13 @@ on:
     paths:
       - '.github/workflows/windows-build.yml'
       - 'scripts/ci/**'
+      - 'CMakeLists.txt'
+      - 'CMakePresets.json'
+      - 'apps/**'
+      - 'include/**'
+      - 'qml/**'
+      - 'shaders/**'
+      - 'src/**'
   pull_request:
     paths:
       - '.github/workflows/windows-build.yml'
@@ -143,6 +150,16 @@ jobs:
           python -m pip install --no-deps --only-binary=:all: --target C:\cuda-hdr nvidia-cuda-runtime-cu12==12.8.90
           if (-not (Test-Path C:\cuda-hdr\nvidia\cuda_runtime\include\cuda.h)) { throw 'cuda.h missing' }
 
+      - name: Stage ONNX Runtime DirectML and DirectML headers (VFG Perf-Optimized and RIFE)
+        run: |
+          New-Item -ItemType Directory -Force C:\ort-dml\ort, C:\ort-dml\dml, C:\ort-tmp | Out-Null
+          curl.exe -fsSL -L -o C:\ort-tmp\ort.zip https://www.nuget.org/api/v2/package/Microsoft.ML.OnnxRuntime.DirectML/1.24.4
+          curl.exe -fsSL -L -o C:\ort-tmp\dml.zip https://www.nuget.org/api/v2/package/Microsoft.AI.DirectML/1.15.4
+          Expand-Archive -Path C:\ort-tmp\ort.zip -DestinationPath C:\ort-dml\ort -Force
+          Expand-Archive -Path C:\ort-tmp\dml.zip -DestinationPath C:\ort-dml\dml -Force
+          if (-not (Test-Path C:\ort-dml\ort\build\native\include\dml_provider_factory.h)) { throw 'dml_provider_factory.h missing' }
+          if (-not (Test-Path C:\ort-dml\dml\include\DirectML.h)) { throw 'DirectML.h missing' }
+
       - name: Configure (preset x64-release)
         run: |
           cmake --preset x64-release -B C:\b `
@@ -153,6 +170,7 @@ jobs:
             -DVEYRA_LIBASS_ROOT=C:/v/installed/x64-windows-static `
             -DVEYRA_LIBDOVI_ROOT=C:/dovi `
             -DVEYRA_CUDA_DRIVER_INCLUDE_DIR=C:/cuda-hdr/nvidia/cuda_runtime/include `
+            -DVEYRA_ORT_DML_ROOT=C:/ort-dml `
             "-DCMAKE_PREFIX_PATH=$env:QT_ROOT_DIR"
 
       - name: Build veyra_qml_ui, virtual camera and shaders
@@ -193,9 +211,8 @@ jobs:
             $env:PATH = $savedPath
           }
           foreach ($forbidden in 'dxcompiler.dll', 'dxil.dll', 'd3dcompiler_47.dll') {
-            $forbiddenPath = Join-Path $stage $forbidden
-            if (Test-Path -LiteralPath $forbiddenPath) {
-              Remove-Item -LiteralPath $forbiddenPath -Force
+            if (Test-Path -LiteralPath (Join-Path $stage $forbidden)) {
+              throw "Forbidden third-party/compiler DLL deployed into CI stage: $forbidden"
             }
           }
           $qmlModules = 'qml/QtCore/qmldir', 'qml/QtCore/qtqmlcoreplugin.dll',

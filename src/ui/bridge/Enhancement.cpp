@@ -35,6 +35,20 @@ void QmlPlayerBridge::setFsrSrSharpness(int value) {
     s.fsrSrSharpness=unsigned(value);
     if(impl_->commit(s))emit settingsChanged();
 }
+int QmlPlayerBridge::fsrSrVersion() const { return int(settings().fsrSrVersion); }
+void QmlPlayerBridge::setFsrSrVersion(int value) {
+    if(value<0||value>=int(engine::kFsrSrVersionCount))return;
+    auto s=settings();
+    const auto version=static_cast<engine::FsrSrVersion>(value);
+    if(s.fsrSrVersion==version)return;
+    s.fsrSrVersion=version;
+    if(impl_->commit(std::move(s)))emit settingsChanged();
+}
+QString QmlPlayerBridge::fsrSrProviderText() const {
+    const auto& v=impl_->snapshot.fsrSrProviderVersion;
+    if(v.empty()||v=="unknown")return {};
+    return QString::fromStdString(v);
+}
 int QmlPlayerBridge::vsrStrength() const { return int(settings().vsrStrength); }
 void QmlPlayerBridge::setVsrStrength(int value) {
     if (value < 0 || value > 100) return;
@@ -299,6 +313,7 @@ QVariantMap QmlPlayerBridge::hdrDisplayInfo()const{
     if(window){displays.request(window,"ui");known=displays.state(displays.monitorOf(window));}
     const engine::DisplayColorState c=known?known->color:engine::DisplayColorState{};
     return {{"valid",c.peakValid},{"plausible",c.peakPlausible},{"peakNits",int(c.peakNits)},
+            {"peakSource",int(c.peakSource)},{"edidName",QString::fromStdString(c.edidName)},
             {"fullFrameNits",int(c.fullFrameNits)},{"minNits",c.minNits}};
 }
 bool QmlPlayerBridge::hdrCurve()const{return settings().hdrCurve.enabled;}
@@ -1238,25 +1253,58 @@ int QmlPlayerBridge::fgMultiplier() const {
     const auto* node = impl_->chain.firstOf(engine::EffectType::FrameGeneration);
     return node && node->enabled ? int(impl_->chain.fgMultiplier) : 1;
 }
-void QmlPlayerBridge::setFgMultiplier(int multiplier) {
+QString QmlPlayerBridge::fgMultiplierChoice() const {
+    const auto* node = impl_->chain.firstOf(engine::EffectType::FrameGeneration);
+    if (!node || !node->enabled) return QStringLiteral("1");
+    if (impl_->chain.fgFiveHalves && impl_->chain.fgMultiplier == 5 &&
+        settings().frameGenerationBackend == engine::FrameGenerationBackend::Vfg)
+        return QStringLiteral("25");
+    return QString::number(impl_->chain.fgMultiplier);
+}
+QString QmlPlayerBridge::fgMultiplierText() const {
+    const auto* node = impl_->chain.firstOf(engine::EffectType::FrameGeneration);
+    if (!node || !node->enabled) return QStringLiteral("1X");
+    if (impl_->chain.fgFiveHalves && impl_->chain.fgMultiplier == 5 &&
+        settings().frameGenerationBackend == engine::FrameGenerationBackend::Vfg)
+        return QStringLiteral("2.5X");
+    return QString::number(impl_->chain.fgMultiplier) + QStringLiteral("X");
+}
+void QmlPlayerBridge::pickFgMultiplierChoice(const QString& choiceId) {
+    auto commitChoice = [&](int multiplier, bool fiveHalves) {
+        auto& chain = impl_->chain;
+        auto* node = chain.firstOf(engine::EffectType::FrameGeneration);
+        if (!node) { if (multiplier > 1) emit notice(tr("请先添加补帧节点"), true); return; }
+        const bool enabled = multiplier > 1;
+        if (node->enabled == enabled && (!enabled || (chain.fgMultiplier == uint32_t(multiplier) && chain.fgFiveHalves == fiveHalves))) return;
+        const auto beforeMultiplier = chain.fgMultiplier; const auto beforeFiveHalves = chain.fgFiveHalves; const auto beforeEnabled = node->enabled;
+        node->enabled = enabled; if (enabled) chain.fgMultiplier = uint32_t(multiplier);
+        chain.fgFiveHalves = enabled && fiveHalves;
+        if (!impl_->revalidate(true)) {
+            const auto error = impl_->validation.message;
+            node->enabled = beforeEnabled; chain.fgMultiplier = beforeMultiplier; chain.fgFiveHalves = beforeFiveHalves; impl_->revalidate();
+            emit notice(uiText(error), true);
+        }
+        emit settingsChanged(); emitChainChanged();
+    };
+    if (choiceId == QLatin1String("25")) {
+        if (settings().frameGenerationBackend != engine::FrameGenerationBackend::Vfg) {
+            emit notice(tr("2.5X 补帧仅支持 VFG 后端"), true); return;
+        }
+        commitChoice(5, true);
+        return;
+    }
+    bool ok = false;
+    const int multiplier = choiceId.toInt(&ok);
+    if (!ok) return;
     const auto choices = engine::frameGenerationMultiplierChoices(settings().frameGenerationBackend);
     const bool legal = std::find(choices.begin(),choices.end(),uint32_t(std::max(multiplier,0)))!=choices.end();
     if (!legal || multiplier > fgMaxMultiplier()) {
         emit notice(tr("补帧倍率超出当前后端范围"), true); return;
     }
-    auto& chain = impl_->chain;
-    auto* node = chain.firstOf(engine::EffectType::FrameGeneration);
-    if (!node) { if (multiplier > 1) emit notice(tr("请先添加补帧节点"), true); return; }
-    const bool enabled = multiplier > 1;
-    if (node->enabled == enabled && (!enabled || chain.fgMultiplier == uint32_t(multiplier))) return;
-    const auto beforeMultiplier = chain.fgMultiplier; const auto beforeEnabled = node->enabled;
-    node->enabled = enabled; if (enabled) chain.fgMultiplier = uint32_t(multiplier);
-    if (!impl_->revalidate(true)) {
-        const auto error = impl_->validation.message;
-        node->enabled = beforeEnabled; chain.fgMultiplier = beforeMultiplier; impl_->revalidate();
-        emit notice(uiText(error), true);
-    }
-    emit settingsChanged(); emitChainChanged();
+    commitChoice(multiplier, false);
+}
+void QmlPlayerBridge::setFgMultiplier(int multiplier) {
+    pickFgMultiplierChoice(QString::number(multiplier));
 }
 
 bool QmlPlayerBridge::colorEnabled() const {return selectedColourSettings().enabled;}

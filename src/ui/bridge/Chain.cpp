@@ -643,6 +643,7 @@ void QmlPlayerBridge::setNodeMode(int mode) {
         auto empty = std::make_unique<engine::EffectChain>();
         empty->mode = engine::ChainMode::Node;
         empty->fgMultiplier = fresh.chain.fgMultiplier;
+        empty->fgFiveHalves = fresh.chain.fgFiveHalves;
         fresh.chain = *empty;
         fresh.editor.reset();
         fresh.selectedNr = fresh.selectedColour = -1;
@@ -812,14 +813,11 @@ int QmlPlayerBridge::addEffect(const QString& type, bool residualStack) {
     }
     const bool fgType=type==QLatin1String("dlss-fg")||type==QLatin1String("xess-fg")||
         type==QLatin1String("fsr3-fg")||type==QLatin1String("fsr4-fg")||type==QLatin1String("vfg-fg")||type==QLatin1String("amdvfg-fg")||type==QLatin1String("anr-fg")||type==QLatin1String("amdfrc-fg")||type==QLatin1String("rife-fg");
-    const auto fgBackend=type==QLatin1String("rife-fg")?engine::FrameGenerationBackend::Rife:type==QLatin1String("amdfrc-fg")?engine::FrameGenerationBackend::AmdFrc:type==QLatin1String("anr-fg")?engine::FrameGenerationBackend::Anr:type==QLatin1String("amdvfg-fg")?engine::FrameGenerationBackend::AmdVfg:type==QLatin1String("vfg-fg")?engine::FrameGenerationBackend::Vfg:type==QLatin1String("fsr4-fg")?engine::FrameGenerationBackend::Fsr4:
+    const auto fgBackend=type==QLatin1String("rife-fg")?engine::FrameGenerationBackend::Rife:type==QLatin1String("amdfrc-fg")?engine::FrameGenerationBackend::AmdFrc:type==QLatin1String("anr-fg")?engine::FrameGenerationBackend::Anr:(type==QLatin1String("vfg-fg")||type==QLatin1String("amdvfg-fg"))?engine::FrameGenerationBackend::Vfg:type==QLatin1String("fsr4-fg")?engine::FrameGenerationBackend::Fsr4:
         type==QLatin1String("fsr3-fg")?engine::FrameGenerationBackend::Fsr:
         type==QLatin1String("xess-fg")?engine::FrameGenerationBackend::XeSS:engine::FrameGenerationBackend::Dlss;
     const auto fgCeiling=engine::twoXFrameGeneration(fgBackend)?2u:fgBackend==engine::FrameGenerationBackend::Rife?3u:
         fgBackend==engine::FrameGenerationBackend::XeSS?uint32_t(xessCeiling(impl_->snapshot)):(fgBackend==engine::FrameGenerationBackend::Vfg||fgBackend==engine::FrameGenerationBackend::AmdVfg)?8u:6u;
-    if(fgType&&fgBackend==engine::FrameGenerationBackend::Vfg&&(!vfgHardwarePossible()||!pipeline::VfgBackend::runtimeAvailable(runtime::localRuntimeDirectory().wstring()))){
-        emit notice(!vfgHardwarePossible()?tr("VFG 需要 NVIDIA RTX 30 / 40 / 50（30 系为实验兼容）"):tr("未找到 VFG 运行组件，请在组件页核对路径"),true);return -1;
-    }
     if (impl_->chain.mode == engine::ChainMode::Node) {
         const bool fg = fgType;
         const engine::EffectInfo* info = nullptr;
@@ -833,7 +831,16 @@ int QmlPlayerBridge::addEffect(const QString& type, bool residualStack) {
         const auto oldLayout = impl_->layout; const auto previous = impl_->facade.pendingSettings();
         const auto oldGlobals = impl_->draftGlobals;
         auto pending = settings();
-        if (fg){pending.frameGenerationBackend=fgBackend;c.fgMultiplier=normalizeFgMultiplier(c.fgMultiplier,fgBackend,fgCeiling);}
+        if (fg){
+            pending.frameGenerationBackend=fgBackend;
+            if (fgBackend == engine::FrameGenerationBackend::Vfg && primaryGpuVendor() == 0x1002u) {
+                pending.vfgPerfOptimized = true;
+                if (pending.vfgQuality != 1u && pending.vfgQuality != 2u)
+                    pending.vfgQuality = 2u;
+            }
+            c.fgMultiplier=normalizeFgMultiplier(c.fgMultiplier,fgBackend,fgCeiling);
+            if(fgBackend!=engine::FrameGenerationBackend::Vfg||c.fgMultiplier!=5)c.fgFiveHalves=false;
+        }
         int index = -1;
         if (fg) for (uint32_t i = 0; i < c.nodeCount; ++i)
             if (c.nodes[i].type == engine::EffectType::FrameGeneration) index = int(i);
@@ -903,8 +910,14 @@ int QmlPlayerBridge::addEffect(const QString& type, bool residualStack) {
         }
         c.nodes[slot].enabled=true;
         c.fgMultiplier=normalizeFgMultiplier(c.fgMultiplier,fgBackend,fgCeiling);
+        if(fgBackend!=engine::FrameGenerationBackend::Vfg||c.fgMultiplier!=5)c.fgFiveHalves=false;
         auto next=previous;engine::fromChain(c,next);
         next.frameGenerationBackend=fgBackend;
+        if (fgBackend == engine::FrameGenerationBackend::Vfg && primaryGpuVendor() == 0x1002u) {
+            next.vfgPerfOptimized = true;
+            if (next.vfgQuality != 1u && next.vfgQuality != 2u)
+                next.vfgQuality = 2u;
+        }
         impl_->validation=engine::validateChain(c);
         if(!impl_->validation.accepted||!next.validate().empty()||
            !unavailableEffects(next).isEmpty()||
@@ -1030,6 +1043,7 @@ bool QmlPlayerBridge::resetNode(uint id) {
     auto& node = impl_->chain.nodes[index];
     if(node.type==engine::EffectType::NrEnhance&&node.nr.residualStack)return setNrLayerParameter(index,"resetStack",1);
     const auto before = node; const auto multiplier = impl_->chain.fgMultiplier;
+    const auto fiveHalves = impl_->chain.fgFiveHalves;
     const auto strict = impl_->chain.fgStrictAdmission;
     const auto previous = impl_->facade.pendingSettings();
     const auto oldGlobals = impl_->draftGlobals;
@@ -1037,7 +1051,7 @@ bool QmlPlayerBridge::resetNode(uint id) {
     node.type = before.type; node.enabled = before.enabled;
     node.viewX = before.viewX; node.viewY = before.viewY;
     if (node.type == engine::EffectType::FrameGeneration) {
-        impl_->chain.fgMultiplier = 2; impl_->chain.fgStrictAdmission = false;
+        impl_->chain.fgMultiplier = 2; impl_->chain.fgFiveHalves = false; impl_->chain.fgStrictAdmission = false;
     }
     if (node.type == engine::EffectType::SuperResolution) {
         const engine::EnhancementSettings defaults;
@@ -1045,6 +1059,7 @@ bool QmlPlayerBridge::resetNode(uint id) {
         impl_->draftGlobals.videoSrQuality = defaults.videoSrQuality;
         impl_->draftGlobals.dlssSrModel = defaults.dlssSrModel;
         impl_->draftGlobals.fsrSrSharpness=defaults.fsrSrSharpness;
+        impl_->draftGlobals.fsrSrVersion=defaults.fsrSrVersion;
         impl_->draftGlobals.vsrStrength=defaults.vsrStrength;
         impl_->draftGlobals.nisSharpness=defaults.nisSharpness;
         impl_->draftGlobals.srPrescale = defaults.srPrescale;
@@ -1056,7 +1071,7 @@ bool QmlPlayerBridge::resetNode(uint id) {
         const auto error = impl_->validation.message; node = before;
         impl_->draftGlobals = oldGlobals;
         impl_->facade.setPending(previous);
-        impl_->chain.fgMultiplier = multiplier; impl_->chain.fgStrictAdmission = strict; impl_->revalidate();
+        impl_->chain.fgMultiplier = multiplier; impl_->chain.fgFiveHalves = fiveHalves; impl_->chain.fgStrictAdmission = strict; impl_->revalidate();
         emit notice(uiText(error), true); return false;
     }
     emitChainChanged(); emit settingsChanged(); return true;
@@ -1660,7 +1675,7 @@ QVariantList QmlPlayerBridge::presetSaveParts() const {
         impl_->chain.nodeCount > 0);
     add("color", tr("色彩"), s.color.enabled ? tr("已启用") : tr("未启用"), s.color.enabled);
     add("fg", tr("补帧"),
-        s.multiplier > 1 ? QStringLiteral("%1X").arg(s.multiplier) : tr("关闭", "off"),
+        s.multiplier > 1 ? (s.isFiveHalves() ? QStringLiteral("2.5X") : QStringLiteral("%1X").arg(s.multiplier)) : tr("关闭", "off"),
         s.multiplier > 1);
     add("audio", tr("声音"),
         s.audioOffsetMs != 0 ? tr("偏移 %1 ms").arg(s.audioOffsetMs) : tr("默认"),

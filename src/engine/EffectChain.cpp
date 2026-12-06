@@ -102,6 +102,7 @@ ChainValidation NodeGraphLayout::project(const EffectChain& chain, EffectChain& 
     candidate->mode = ChainMode::Node;
     candidate->fgMultiplier = chain.fgMultiplier;
     candidate->fgStrictAdmission = chain.fgStrictAdmission;
+    candidate->fgFiveHalves = chain.fgFiveHalves;
     uint32_t id = inputNext;
     while (id > Output) {
         const auto i = size_t(indexOf(chain, id));
@@ -356,6 +357,7 @@ EffectChain toChain(const EnhancementSettings& settings) {
     chain.mode = ChainMode::List;
     chain.fgStrictAdmission = settings.fgStrictAdmission;
     chain.fgMultiplier = std::max(2u, settings.multiplier);
+    chain.fgFiveHalves = settings.fgFiveHalves && settings.frameGenerationBackend == FrameGenerationBackend::Vfg && chain.fgMultiplier == 5;
     chain.beautyDetection = settings.beautyDetection;
     // A full chain never overwrites its last node: it is flagged, and validateChain()
     // refuses it, instead of a stage disappearing (the old 16-node chain did that).
@@ -439,6 +441,7 @@ ChainValidation restoreRuntimeOrder(const EnhancementSettings& settings, const C
     restored.nodeCount = order.nodeCount;
     restored.fgMultiplier = source.fgMultiplier;
     restored.fgStrictAdmission = source.fgStrictAdmission;
+    restored.fgFiveHalves = source.fgFiveHalves;
     restored.beautyDetection = source.beautyDetection;
     std::array<bool, kMaxChainNodes> used{};
     // An anti-aliasing or beauty node that is switched off with its default values
@@ -563,6 +566,7 @@ void fromChain(const EffectChain& chain, EnhancementSettings& settings) {
             break;
         case EffectType::FrameGeneration:
             settings.multiplier = node.enabled ? std::max(2u, chain.fgMultiplier) : 1;
+            settings.fgFiveHalves = node.enabled && chain.fgFiveHalves && chain.fgMultiplier == 5;
             if (node.protection != ProtectionSettings{}) {
                 settings.exclusion = node.protection;
                 settings.exclusion.enabled = false;
@@ -702,6 +706,7 @@ ChainValidation compileChainExecutionPlan(const EffectChain& chain, const ChainE
 ChainGlobalSettings ChainGlobalSettings::capture(const EnhancementSettings& s) {
     ChainGlobalSettings c;
     c.srTarget = s.srTarget; c.videoSrQuality = s.videoSrQuality; c.dlssSrModel = s.dlssSrModel;
+    c.fsrSrVersion = s.fsrSrVersion;
     c.fsrSrSharpness=s.fsrSrSharpness;c.vsrStrength=s.vsrStrength;c.nisSharpness=s.nisSharpness;
     c.srPrescale = s.srPrescale; c.srOutput = s.srOutput;
     c.smartSr = s.smartSr;
@@ -711,6 +716,7 @@ ChainGlobalSettings ChainGlobalSettings::capture(const EnhancementSettings& s) {
     c.vfgFlowResolution=s.vfgFlowResolution;
     c.vfgHighFlowResolution=s.vfgHighFlowResolution;
     c.amdVfgFlowResolution=s.amdVfgFlowResolution;
+    c.vfgPerfOptimized=s.vfgPerfOptimized;
     c.opticalFlowBackend = s.opticalFlowBackend; c.amdFlowHalfResolution = s.amdFlowHalfResolution;
     c.nvidiaFlowGrid = s.nvidiaFlowGrid;
     c.nrPolicy = s.nrPolicy;
@@ -726,6 +732,7 @@ void ChainGlobalSettings::apply(EnhancementSettings& s) const {
     s.hdrCurve=hdrCurve;s.hdrMetadata=hdrMetadata;
     s.nrModelLab=nrModelLab;
     s.srTarget = srTarget; s.videoSrQuality = videoSrQuality; s.dlssSrModel = dlssSrModel;
+    s.fsrSrVersion = fsrSrVersion;
     s.fsrSrSharpness=fsrSrSharpness;s.vsrStrength=vsrStrength;s.nisSharpness=nisSharpness;
     s.srPrescale = srPrescale; s.srOutput = srOutput;
     s.smartSr = smartSr;
@@ -735,6 +742,7 @@ void ChainGlobalSettings::apply(EnhancementSettings& s) const {
     s.vfgFlowResolution=vfgFlowResolution;
     s.vfgHighFlowResolution=vfgHighFlowResolution;
     s.amdVfgFlowResolution=amdVfgFlowResolution;
+    s.vfgPerfOptimized=vfgPerfOptimized;
     s.opticalFlowBackend = opticalFlowBackend; s.amdFlowHalfResolution = amdFlowHalfResolution;
     s.nvidiaFlowGrid = nvidiaFlowGrid;
 }
@@ -754,10 +762,11 @@ void ChainConfiguration::apply(EnhancementSettings& s) const {
 
 bool ChainConfiguration::operator==(const ChainConfiguration& other) const {
     return chain == other.chain && srTarget == other.srTarget && videoSrQuality == other.videoSrQuality && dlssSrModel == other.dlssSrModel &&
-        fsrSrSharpness==other.fsrSrSharpness && vsrStrength==other.vsrStrength && nisSharpness==other.nisSharpness && srPrescale == other.srPrescale && srOutput == other.srOutput && smartSr == other.smartSr &&
+        fsrSrVersion == other.fsrSrVersion && fsrSrSharpness==other.fsrSrSharpness && vsrStrength==other.vsrStrength && nisSharpness==other.nisSharpness && srPrescale == other.srPrescale && srOutput == other.srOutput && smartSr == other.smartSr &&
         dualSrEnabled==other.dualSrEnabled&&dualSrTarget==other.dualSrTarget&&dualSrQuality==other.dualSrQuality&&
         fgBackend == other.fgBackend && vfgQuality == other.vfgQuality && vfgFlowResolution == other.vfgFlowResolution &&
         vfgHighFlowResolution == other.vfgHighFlowResolution && amdVfgFlowResolution == other.amdVfgFlowResolution &&
+        vfgPerfOptimized == other.vfgPerfOptimized &&
         flow == other.flow && opticalFlowBackend == other.opticalFlowBackend &&
         amdFlowHalfResolution == other.amdFlowHalfResolution && nvidiaFlowGrid == other.nvidiaFlowGrid &&
         nrPolicy == other.nrPolicy &&
@@ -786,6 +795,7 @@ bool ChainConfiguration::valid() const {
             auto single = std::make_unique<EffectChain>();
             single->mode = ChainMode::Node; single->nodeCount = 1;
             single->nodes[0] = editor->nodes.nodes[i]; single->fgMultiplier = editor->nodes.fgMultiplier;
+            single->fgFiveHalves = editor->nodes.fgFiveHalves;
             if (!validateChain(*single).accepted) return false;
             auto parameters = std::make_unique<EnhancementSettings>();
             fromChain(*single, *parameters);
@@ -794,6 +804,7 @@ bool ChainConfiguration::valid() const {
         }
     }
     if (!validateChain(chain).accepted || chain.fgMultiplier < 2 || chain.fgMultiplier > ((fgBackend==FrameGenerationBackend::Vfg||fgBackend==FrameGenerationBackend::AmdVfg)?8u:6u) ||
+        (chain.fgFiveHalves && (fgBackend != FrameGenerationBackend::Vfg || chain.fgMultiplier != 5)) ||
         !pipeline::validNrSizePolicy(nrPolicy)) return false;
     const auto& selectable = editor ? editor->nodes : chain;
     const auto selectionOk = [&](int index, EffectType type) {
@@ -852,8 +863,9 @@ bool requiresGraphRebuild(const EnhancementSettings& savedPrevious, const Enhanc
         // The real sizes come from ResolutionPlan, which needs the source
         // extent; the caller compares those separately. Here we compare the
         // inputs that decide them.
-        return std::array<uint64_t, 8>{
+        return std::array<uint64_t, 9>{
             uint64_t(s.sr), uint64_t(s.nr), uint64_t(s.multiplier),
+            uint64_t(s.fgFiveHalves),
             uint64_t(s.nrRuntime), uint64_t(s.nrTemporal), uint64_t(s.videoHdr.enabled),
             uint64_t(s.color.enabled), uint64_t(s.videoSrQuality)};
     };
@@ -875,6 +887,9 @@ bool requiresGraphRebuild(const EnhancementSettings& savedPrevious, const Enhanc
     if(previous.dualSrEnabled!=next.dualSrEnabled||previous.dualSrTarget!=next.dualSrTarget||previous.dualSrQuality!=next.dualSrQuality)return true;
     // A different DLSS SR model (render preset) needs a new SR feature.
     if (previous.dlssSrModel != next.dlssSrModel) return true;
+    // The FSR SR provider generation is chosen when the context is created; the
+    // sharpening is a dispatch uniform and never forces a rebuild.
+    if (previous.fsrSrVersion != next.fsrSrVersion) return true;
     if (previous.frameGenerationBackend != next.frameGenerationBackend) return true;
     if (previous.vfgQuality != next.vfgQuality) return true;
     if (previous.vfgFlowResolution != next.vfgFlowResolution || previous.vfgHighFlowResolution != next.vfgHighFlowResolution ||
@@ -889,6 +904,7 @@ bool requiresGraphRebuild(const EnhancementSettings& savedPrevious, const Enhanc
     if (previous.fgAntiFlicker != next.fgAntiFlicker) return true;
     if (previous.dlssgLite != next.dlssgLite) return true;
     if (previous.vfgAutoRegulate != next.vfgAutoRegulate) return true;
+    if (previous.vfgPerfOptimized != next.vfgPerfOptimized) return true;
     if (previous.hudAllEffects != next.hudAllEffects || previous.subtitleHold != next.subtitleHold) return true;
     // Live HUD Lock owns its mask and compose passes (pipeline/HudLock.h).
     if ((next.hudAllEffects || (previous.multiplier > 1 && next.multiplier > 1)) &&

@@ -168,9 +168,13 @@ bool exportVideo(const std::wstring& input,const std::wstring& output,PlayerOpti
         if(cancel)break;
         if(gd.hdrOutput&&!hevc){hevc=true;fgNote+=fgNote.empty()?L"HDR 视频自动使用 HEVC Main10 编码":L"；HDR 视频自动使用 HEVC Main10 编码";}
         if(!fgNote.empty())progress(0,fgNote);
-        const AVRational rate=av_mul_q({rateNum,rateDen},{int(options.fg?options.fgMultiplier:1),1});
+        const bool fiveHalves = options.settings.isFiveHalves();
+        const AVRational fgFactor = fiveHalves
+            ? AVRational{5, 2}
+            : AVRational{int(options.fg ? options.fgMultiplier : 1), 1};
+        const AVRational rate=av_mul_q({rateNum,rateDen},fgFactor);
         constexpr AVRational mediaTimeBase{1,1000000};
-        veyra::log::info("export-timeline",std::format("source-timed export nominal={}/{} encoder={}/{} fg={} backend={} note={} (no CFR preflight or output decode verification)",rateNum,rateDen,rate.num,rate.den,options.fg?options.fgMultiplier:1,frameGenerationBackendName(options.settings.frameGenerationBackend),utf8(fgNote)));
+        veyra::log::info("export-timeline",std::format("source-timed export nominal={}/{} encoder={}/{} fg={}{} backend={} note={} (no CFR preflight or output decode verification)",rateNum,rateDen,rate.num,rate.den,fiveHalves?"2.5X":std::to_string(options.fg?options.fgMultiplier:1),fiveHalves?"":"X",frameGenerationBackendName(options.settings.frameGenerationBackend),utf8(fgNote)));
         if(avformat_alloc_output_context2(&mux,nullptr,options.exportMedia.container==ExportContainer::Matroska?"matroska":"mp4",utf8(partial).c_str())<0||!mux)break;
         videoStream=avformat_new_stream(mux,nullptr);if(!videoStream)break;videoStream->time_base=mediaTimeBase;videoStream->avg_frame_rate=rate;
         auto* cp=videoStream->codecpar;cp->codec_type=AVMEDIA_TYPE_VIDEO;cp->codec_id=hevc?AV_CODEC_ID_HEVC:AV_CODEC_ID_H264;cp->width=gd.workWidth;cp->height=gd.workHeight;
@@ -232,8 +236,23 @@ bool exportVideo(const std::wstring& input,const std::wstring& output,PlayerOpti
         auto freePacket=[](AVPacket* p){av_packet_free(&p);};
         std::unique_ptr<AVPacket,decltype(freePacket)> pendingVideo(av_packet_alloc(),freePacket);
         if(!pendingVideo)break;
+        auto writeHeaderIfReady=[&](){
+            if(headerWritten)return true;
+            if(!encoder)return false;
+            const auto headers=encoder->headers();
+            if(headers.empty())return false;
+            av_freep(&cp->extradata);cp->extradata_size=0;
+            cp->extradata=static_cast<uint8_t*>(av_mallocz(headers.size()+AV_INPUT_BUFFER_PADDING_SIZE));
+            if(!cp->extradata){failureReason=L"分配编码器参数集内存失败";return false;}
+            memcpy(cp->extradata,headers.data(),headers.size());cp->extradata_size=int(headers.size());
+            const int rc=avformat_write_header(mux,nullptr);
+            if(rc<0)return failAv(L"写入封装文件头",rc);
+            headerWritten=true;
+            return true;
+        };
         auto flushVideo=[&](int64_t endUs){
             auto* pkt=pendingVideo.get();if(!pkt->size)return true;
+            if(!headerWritten)return false;
             pkt->duration=std::max<int64_t>(1,endUs-pkt->pts);
             audioEndSeconds=(pkt->pts+pkt->duration)/1000000.0;
             av_packet_rescale_ts(pkt,mediaTimeBase,videoStream->time_base);
@@ -242,7 +261,10 @@ bool exportVideo(const std::wstring& input,const std::wstring& output,PlayerOpti
             ++written;return writeAudioUntil(audioEndSeconds);
         };
         auto writer=[&](const uint8_t* bytes,size_t size,int64_t pts,bool key){
-            if(!headerWritten)return false;
+            if(!headerWritten&&!writeHeaderIfReady()){
+                if(failureReason.empty())failureReason=L"编码器未输出视频参数集（SPS/PPS）";
+                return false;
+            }
             if(timestamps.empty()||timestamps.front().first!=pts){failureReason=L"编码器返回了未知帧序号";return false;}
             const auto timeUs=timestamps.front().second;timestamps.pop_front();
             if(!flushVideo(timeUs))return false;
@@ -267,11 +289,13 @@ bool exportVideo(const std::wstring& input,const std::wstring& output,PlayerOpti
         if(hevc&&tenBitEncoded)cp->profile=AV_PROFILE_HEVC_MAIN_10;
         encoderName=encoder->describe();
         veyra::log::info("export",std::format("encoder={} codec={} rateControl={} bitrateMbps={} rate={}/{}",std::string(sink::encoderBackendName(encoder->backend())),hevc?"HEVC":"H264",std::string(sink::exportRateControlName(encoderConfig.rateControl)),encoderConfig.bitrateMbps,rate.num,rate.den));
-        auto headers=encoder->headers();cp->extradata=static_cast<uint8_t*>(av_mallocz(headers.size()+AV_INPUT_BUFFER_PADDING_SIZE));if(!cp->extradata)break;memcpy(cp->extradata,headers.data(),headers.size());cp->extradata_size=int(headers.size());
         int muxResult=avio_open(&mux->pb,utf8(partial).c_str(),AVIO_FLAG_WRITE);
         if(muxResult<0){failAv(L"创建输出文件",muxResult);break;}
-        muxResult=avformat_write_header(mux,nullptr);
-        if(muxResult<0){failAv(L"写入封装文件头",muxResult);break;}headerWritten=true;
+        if(!encoder->headers().empty()){
+            if(!writeHeaderIfReady())break;
+        }else{
+            veyra::log::info("export","encoder deferred sequence header; will write mux header before first encoded packet");
+        }
         uint64_t sourceCount=0,generatedCount=0,holdCount=0;int64_t outputIndex=0;bool error=false;std::shared_ptr<pipeline::FrameLease> lastReal;
         double previousPts=0;int64_t lastOutputUs=-1;ContinuousTimeline timeline;
         uint64_t slowFrames=0;
@@ -356,6 +380,8 @@ bool exportVideo(const std::wstring& input,const std::wstring& output,PlayerOpti
             pendingFrames.pop_front();return true;
         };
         const uint32_t multiplier=options.fg?options.fgMultiplier:1u;
+        const double frameStepSeconds = fiveHalves ? (sourceInterval * 2.0 / 5.0) : (sourceInterval / multiplier);
+        bool lastRealOmitted = false;
         auto encodeAt=[&](unsigned slot,bool generated,double seconds){
             const int64_t timeUs=std::max(lastOutputUs+1,int64_t(std::llround(seconds*1000000)));
             timestamps.emplace_back(outputIndex,timeUs);lastOutputUs=timeUs;
@@ -389,20 +415,31 @@ bool exportVideo(const std::wstring& input,const std::wstring& output,PlayerOpti
             const auto readyStart=std::chrono::steady_clock::now();
             if(!asyncNvenc&&!waitCompleted(out,readyStart,sourceCount))break;
             if(sourceCount>0&&options.fg){
-                for(uint32_t j=1;j<options.fgMultiplier;++j){
+                auto encodeGeneratedSubframe=[&](uint32_t j){
                     pipeline::BatchFrame* item=nullptr;
                     for(uint32_t k=0;k<out.batch.count;++k)if(out.batch.frames[k].subframe==j&&out.batch.frames[k].validity==pipeline::GenerationValidity::Valid)item=&out.batch.frames[k];
                     const double generatedPts=previousPts+(pts-previousPts)*j/multiplier;
-                    if(item){if(!encodeAt(item->lease->slot,true,generatedPts)){error=true;break;}item->lease->consumerFence=ring.lastSignaledValue();++generatedCount;}
-                    else {if(!lastReal||!encodeAt(lastReal->slot,false,generatedPts)){error=true;break;}lastReal->consumerFence=ring.lastSignaledValue();++holdCount;}
+                    if(item){if(!encodeAt(item->lease->slot,true,generatedPts))return false;item->lease->consumerFence=ring.lastSignaledValue();++generatedCount;}
+                    else {if(!lastReal||!encodeAt(lastReal->slot,false,generatedPts))return false;lastReal->consumerFence=ring.lastSignaledValue();++holdCount;}
+                    return true;
+                };
+                if(fiveHalves){
+                    const std::array<uint32_t,2> fiveSubs=out.fgFiveHalvesOdd?std::array<uint32_t,2>{1u,3u}:std::array<uint32_t,2>{2u,4u};
+                    for(uint32_t j:fiveSubs)if(!encodeGeneratedSubframe(j)){error=true;break;}
+                }else{
+                    for(uint32_t j=1;j<options.fgMultiplier;++j)if(!encodeGeneratedSubframe(j)){error=true;break;}
                 }
             }
             if(error)break;
-            auto& real=out.batch.frames[out.batch.count-1];
-            if(!encodeAt(real.lease->slot,false,pts)){error=true;break;}
-            real.lease->consumerFence=ring.lastSignaledValue();lastReal=real.lease;
+            lastRealOmitted=fiveHalves&&out.realOmitted;
+            uint64_t consumerFence=ring.lastSignaledValue();
+            if(!lastRealOmitted){
+                auto& real=out.batch.frames[out.batch.count-1];
+                if(!encodeAt(real.lease->slot,false,pts)){error=true;break;}
+                real.lease->consumerFence=ring.lastSignaledValue();lastReal=real.lease;
+                consumerFence=real.lease->consumerFence;
+            }
             if(asyncNvenc){
-                const uint64_t consumerFence=real.lease->consumerFence;
                 pendingFrames.push_back({std::move(out),consumerFence,sourceCount,readyStart});
                 maxInFlight=std::max(maxInFlight,unsigned(pendingFrames.size()));
             }
@@ -417,11 +454,11 @@ bool exportVideo(const std::wstring& input,const std::wstring& output,PlayerOpti
             deviceLost=true;
             failureReason=std::format(L"显卡驱动在第 {} 帧卡死并被系统重置（0x{:X}）。40 系显卡开社区版 NR 时偶发；可关闭 NR、把 NR 内部分辨率调低或换光流后重试",sourceCount+1,removedReason);
         }
-        if(deviceLost&&!cancel&&resume&&(written>0||pendingVideo->size)){
+        if(deviceLost&&!cancel&&resume&&headerWritten&&(written>0||pendingVideo->size)){
             // Close what the encoder already returned into a valid file; the lost device is
             // not asked to drain. The next part starts half a frame after the last written
             // frame, so the following source frame is neither repeated nor lost to rounding.
-            const double frameSeconds=sourceInterval/multiplier;
+            const double frameSeconds=frameStepSeconds;
             const int64_t endUs=pendingVideo->size?pendingVideo->pts+std::max<int64_t>(1,std::llround(frameSeconds*1000000)):std::llround(audioEndSeconds*1000000);
             if(flushVideo(endUs)&&writeAudioUntil(audioEndSeconds,true)&&av_write_trailer(mux)>=0){
                 resume->resumable=true;resume->originSeconds=videoOriginSeconds;
@@ -432,15 +469,23 @@ bool exportVideo(const std::wstring& input,const std::wstring& output,PlayerOpti
             } else veyra::log::error("export-resume","the part written before the device loss could not be closed; not resumable");
         }
         if(error||cancel)break;
-        if(options.fg&&lastReal)for(uint32_t j=1;j<multiplier;++j){if(!encodeAt(lastReal->slot,false,previousPts+sourceInterval*j/multiplier)){error=true;break;}++holdCount;}
+        if(options.fg&&lastReal){
+            if(fiveHalves){
+                const std::array<uint32_t,2> tailSubs=lastRealOmitted?std::array<uint32_t,2>{1u,3u}:std::array<uint32_t,2>{2u,4u};
+                for(uint32_t j:tailSubs){if(!encodeAt(lastReal->slot,false,previousPts+sourceInterval*j/multiplier)){error=true;break;}++holdCount;}
+            }else{
+                for(uint32_t j=1;j<multiplier;++j){if(!encodeAt(lastReal->slot,false,previousPts+sourceInterval*j/multiplier)){error=true;break;}++holdCount;}
+            }
+        }
         if(error)break;
         veyra::log::info("export-counts",std::format("slowFrames={} source={} generated={} hold={} output={} multiplier={} repairedTimestamps={} backend={} vfgQuality={} encoder={} bitrateMbps={} note={} (holds are not generated frames)",slowFrames,sourceCount,generatedCount,holdCount,outputIndex,multiplier,repairedTimestamps,frameGenerationBackendName(options.settings.frameGenerationBackend),options.settings.vfgQuality,std::string(sink::encoderBackendName(encoder->backend())),options.settings.exportBitrateMbps,utf8(fgNote)));
         progress(.99,L"正在收尾：等待编码器输出剩余帧");
         if(!encoder->finish()){if(failureReason.empty())failureReason=L"编码器收尾失败，请查看编码器诊断";break;}
         veyra::log::info("export-pipeline",std::format("source={} pipelineMs={:.3f} completionWaitMs={:.3f} mode={} fenceEvents={} maxInFlight={}",
             sourceCount,std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-pipelineStart).count(),completionWaitMs,asyncNvenc?"async":"serial",fenceEvents,maxInFlight));
-        const int64_t estimatedEnd=lastOutputUs+std::max<int64_t>(1,int64_t(std::llround(sourceInterval*1000000/multiplier)));
+        const int64_t estimatedEnd=lastOutputUs+std::max<int64_t>(1,int64_t(std::llround(frameStepSeconds*1000000)));
         const int64_t finalEnd=requestedEnd>0?std::min(estimatedEnd,int64_t(std::llround((requestedEnd-videoOriginSeconds)*1000000))):estimatedEnd;
+        if(!headerWritten){if(failureReason.empty())failureReason=L"编码器未输出视频参数集（SPS/PPS）";break;}
         if(!flushVideo(finalEnd))break;
         if(!writeAudioUntil(audioEndSeconds,true))break;
         progress(.995,L"正在收尾：写入封装索引");

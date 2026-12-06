@@ -47,6 +47,7 @@ struct FrameBatch {
     // frames in a single batch.
     std::array<BatchFrame,Capacity> frames{};
     uint32_t count=0;
+    bool fiveHalves=false;
     static int64_t interpolate(int64_t a,int64_t b,uint32_t j,uint32_t n) {
         // The application accepts at most one second between continuous endpoints.
         if(n<2||n>Capacity||j==0||j>=n||b<=a||a>INT64_MAX-10000000||b>a+10000000)
